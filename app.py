@@ -1,20 +1,24 @@
 import os
 import cv2
 import numpy as np
+import mediapipe as mp
 from flask import Flask, request, jsonify, render_template_string
 
 app = Flask(__name__)
 
-# --- Инициализация ArUco (для кубика) ---
-aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+# --- 1. Инициализация ArUco (Словарь 4x4_250) ---
+aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250)
 aruco_params = cv2.aruco.DetectorParameters()
-# Жесткая фильтрация, чтобы кубик не находился в проводах
+# Строгие параметры, чтобы не находил маркеры в проводах
 aruco_params.minMarkerPerimeterRate = 0.05
 aruco_params.maxMarkerPerimeterRate = 4.0
 aruco_params.polygonalApproxAccuracyRate = 0.05
 aruco_params.errorCorrectionRate = 0.6
-
 detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
+
+# --- 2. Инициализация MediaPipe (Части тела) ---
+mp_pose = mp.solutions.pose
+pose_detector = mp_pose.Pose(static_image_mode=True, min_detection_confidence=0.5)
 
 HTML = '''
 <!DOCTYPE html>
@@ -22,7 +26,7 @@ HTML = '''
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Зрение робота v3 (Без маркеров края)</title>
+    <title>Зрение робота v7</title>
     <style>
         body { font-family: sans-serif; background: #121212; color: #e0e0e0; text-align: center; padding: 10px; margin: 0; }
         video { width: 100%; max-width: 400px; border-radius: 12px; border: 2px solid #333; background: #000; }
@@ -40,7 +44,7 @@ HTML = '''
     </style>
 </head>
 <body>
-    <h3>🤖 Тест зрения v3</h3>
+    <h3>🤖 Тест зрения v7</h3>
     <video id="video" autoplay playsinline muted></video>
     <canvas id="canvas"></canvas>
     
@@ -49,14 +53,8 @@ HTML = '''
         <button id="stopBtn" onclick="stopTest()" disabled>⏹ Стоп</button>
     </div>
 
-    <div class="human-readable" id="humanResult">
-        Нажмите «Старт»...
-    </div>
-
-    <details>
-        <summary>Показать JSON</summary>
-        <pre id="jsonResult">Ожидание...</pre>
-    </details>
+    <div class="human-readable" id="humanResult">Нажмите «Старт»...</div>
+    <details><summary>Показать JSON</summary><pre id="jsonResult">Ожидание...</pre></details>
 
     <script>
         const video = document.getElementById('video');
@@ -71,25 +69,15 @@ HTML = '''
                 video.srcObject = stream;
                 document.getElementById('startBtn').disabled = true;
                 document.getElementById('stopBtn').disabled = false;
-                
-                video.onloadedmetadata = () => {
-                    canvas.width = 640;
-                    canvas.height = 480;
-                };
-
+                video.onloadedmetadata = () => { canvas.width = 640; canvas.height = 480; };
                 intervalId = setInterval(captureAndSend, 1500);
                 humanResult.innerHTML = "🔄 Анализирую...";
-            } catch (e) {
-                alert('Ошибка камеры: ' + e.message);
-            }
+            } catch (e) { alert('Ошибка камеры: ' + e.message); }
         }
 
         function stopTest() {
             if (intervalId) clearInterval(intervalId);
-            if (video.srcObject) {
-                video.srcObject.getTracks().forEach(t => t.stop());
-                video.srcObject = null;
-            }
+            if (video.srcObject) { video.srcObject.getTracks().forEach(t => t.stop()); video.srcObject = null; }
             document.getElementById('startBtn').disabled = false;
             document.getElementById('stopBtn').disabled = true;
             humanResult.innerHTML = "⏹ Остановлено.";
@@ -99,40 +87,31 @@ HTML = '''
             if (!video.videoWidth) return;
             const ctx = canvas.getContext('2d');
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            
             canvas.toBlob(async (blob) => {
                 const formData = new FormData();
                 formData.append('image', blob, 'frame.jpg');
-                
                 try {
                     const resp = await fetch('/analyze', { method: 'POST', body: formData });
                     const text = await resp.text();
-                    
                     try {
                         const data = JSON.parse(text);
                         let humanText = "";
                         
-                        if (data.cube.detected) {
-                            humanText += `🟦 <b>Кубик найден!</b> (ID: <span>${data.cube.ids.join(', ')}</span>)<br>`;
-                        } else {
-                            humanText += `❌ Кубик не вижу.<br>`;
-                        }
-
-                        if (data.edge.detected) {
-                            humanText += `⚠️ <b class="warn">ОПАСНО! Вижу угол стола!</b><br>`;
-                        } else {
-                            humanText += `✅ Угол стола далеко.<br>`;
-                        }
-
+                        if (data.cube.detected) humanText += `🟦 <b>Кубик найден!</b> (ID: <span>${data.cube.ids.join(', ')}</span>)<br>`;
+                        else humanText += `❌ Кубик не вижу.<br>`;
+                        
+                        if (data.edge.detected) humanText += `⚠️ <b class="warn">ВИЖУ КРАЙ СТОЛА!</b> (${data.edge.method})<br>`;
+                        else humanText += `✅ Край далеко.<br>`;
+                        
+                        if (data.body.detected) humanText += `🦵 <b>Человек/часть тела!</b><br>`;
+                        else humanText += `❌ Человека не вижу.<br>`;
+                        
+                        if (data.objects.length > 0) humanText += `📦 Других объектов: <span>${data.objects.length}</span><br>`;
+                        
                         humanResult.innerHTML = humanText;
                         jsonResult.textContent = JSON.stringify(data, null, 2);
-
-                    } catch (e) {
-                        humanResult.innerHTML = `<span class="warn">Ошибка сервера:</span><br>${text.substring(0, 100)}...`;
-                    }
-                } catch (e) {
-                    humanResult.innerHTML = `<span class="warn">Ошибка сети: ${e.message}</span>`;
-                }
+                    } catch (e) { humanResult.innerHTML = `<span class="warn">Ошибка сервера:</span> ${text.substring(0, 100)}...`; }
+                } catch (e) { humanResult.innerHTML = `<span class="warn">Ошибка сети: ${e.message}</span>`; }
             }, 'image/jpeg', 0.7);
         }
     </script>
@@ -144,85 +123,93 @@ HTML = '''
 def index():
     return render_template_string(HTML)
 
-def find_table_corner(frame):
-    """
-    Умный алгоритм поиска угла стола (пересечения двух линий).
-    """
+def detect_table_edge(frame):
+    """Ищет край стола: угол ИЛИ длинная горизонтальная линия внизу."""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    
-    # 1. Размытие для устранения шума
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    
-    # 2. Выделение границ (Canny)
     edges = cv2.Canny(blurred, 50, 150)
-    
-    # 3. Поиск прямых линий (Хаф)
     lines = cv2.HoughLinesP(edges, 1, np.pi/180, threshold=80, minLineLength=100, maxLineGap=20)
-    
     if lines is None:
-        return False
+        return False, None
 
-    # Ищем две линии: одну примерно горизонтальную, другую примерно вертикальную
     horiz_line = None
     vert_line = None
-    
+    long_horiz_line = None
+    h, w = frame.shape[:2]
+
     for line in lines:
         line = line.flatten()
-        if len(line) >= 4:
-            x1, y1, x2, y2 = line[0], line[1], line[2], line[3]
-            angle = np.degrees(np.arctan2(y2 - y1, x2 - x1))
-            
-            # Горизонтальная линия (угол близок к 0 или 180)
-            if abs(angle) < 20 or abs(angle) > 160:
-                horiz_line = (x1, y1, x2, y2)
-            # Вертикальная линия (угол близок к 90 или -90)
-            elif abs(abs(angle) - 90) < 20:
-                vert_line = (x1, y1, x2, y2)
-                
-    # Если нашли и горизонтальную, и вертикальную -> значит видим угол
+        if len(line) < 4: continue
+        x1, y1, x2, y2 = line[0], line[1], line[2], line[3]
+        angle = np.degrees(np.arctan2(y2 - y1, x2 - x1))
+        length = np.hypot(x2 - x1, y2 - y1)
+
+        # Поиск угла (гориз + верт)
+        if abs(angle) < 20 or abs(angle) > 160:
+            horiz_line = (x1, y1, x2, y2)
+        elif abs(abs(angle) - 90) < 20:
+            vert_line = (x1, y1, x2, y2)
+
+        # Поиск длинной линии (вид сверху)
+        if abs(angle) < 15 and length > w * 0.35 and ((y1 + y2) / 2) > h * 0.45:
+            long_horiz_line = (x1, y1, x2, y2)
+
     if horiz_line is not None and vert_line is not None:
-        # Проверяем, что этот угол находится в нижней половине экрана (близко к роботу)
-        # Берем среднюю точку между линиями
         mid_y = (horiz_line[1] + vert_line[1]) / 2
-        if mid_y > frame.shape[0] * 0.4: # Если угол в нижней части кадра
-            return True
-            
-    return False
+        if mid_y > h * 0.4:
+            return True, "angle"
+    if long_horiz_line is not None:
+        return True, "horizontal_line"
+    return False, None
 
 @app.route('/analyze', methods=['POST'])
 def analyze():
     try:
         file = request.files.get('image')
-        if not file:
-            return jsonify({"error": "No image"}), 400
-        
+        if not file: return jsonify({"error": "No image"}), 400
         np_arr = np.frombuffer(file.read(), np.uint8)
         frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        if frame is None:
-            return jsonify({"error": "Invalid image"}), 400
+        if frame is None: return jsonify({"error": "Invalid image"}), 400
 
         result = {
             "cube": {"detected": False, "ids": []},
-            "edge": {"detected": False}
+            "edge": {"detected": False, "method": None},
+            "body": {"detected": False},
+            "objects": []
         }
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         
-        # --- 1. Поиск Кубика ---
+        # 1. Кубик (Маркер 55 из словаря 4x4_250)
         corners, ids, _ = detector.detectMarkers(gray)
         if ids is not None:
-            ids_list = ids.flatten().tolist()
-            for marker_id in ids_list:
-                if 0 <= marker_id <= 5:
+            for marker_id in ids.flatten().tolist():
+                if marker_id == 55:
                     result["cube"]["detected"] = True
-                    if marker_id not in result["cube"]["ids"]:
-                        result["cube"]["ids"].append(marker_id)
+                    result["cube"]["ids"].append(55)
 
-        # --- 2. Поиск Края стола (Угла) ---
-        result["edge"]["detected"] = find_table_corner(frame)
+        # 2. Край стола (Линии)
+        edge_detected, method = detect_table_edge(frame)
+        if edge_detected:
+            result["edge"]["detected"] = True
+            result["edge"]["method"] = method
+
+        # 3. Части тела (MediaPipe Pose)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        pose_res = pose_detector.process(rgb)
+        if pose_res.pose_landmarks:
+            result["body"]["detected"] = True
+
+        # 4. Остальные объекты (Контуры)
+        edges = cv2.Canny(gray, 30, 100)
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if area > 2000:  # Игнорируем мелкий мусор
+                x, y, w, h = cv2.boundingRect(cnt)
+                result["objects"].append({"x": int(x), "y": int(y), "w": int(w), "h": int(h)})
 
         return jsonify(result)
-    
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
