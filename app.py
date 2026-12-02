@@ -1,24 +1,19 @@
 import os
 import cv2
 import numpy as np
-import mediapipe as mp
 from flask import Flask, request, jsonify, render_template_string
 
 app = Flask(__name__)
 
-# --- 1. Инициализация ArUco (Словарь 4x4_250) ---
+# --- Инициализация ArUco (Словарь 4x4_250) ---
 aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250)
 aruco_params = cv2.aruco.DetectorParameters()
-# Строгие параметры, чтобы не находил маркеры в проводах
+# Жесткая фильтрация для кубика
 aruco_params.minMarkerPerimeterRate = 0.05
 aruco_params.maxMarkerPerimeterRate = 4.0
 aruco_params.polygonalApproxAccuracyRate = 0.05
 aruco_params.errorCorrectionRate = 0.6
 detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
-
-# --- 2. Инициализация MediaPipe (Части тела) ---
-mp_pose = mp.solutions.pose
-pose_detector = mp_pose.Pose(static_image_mode=True, min_detection_confidence=0.5)
 
 HTML = '''
 <!DOCTYPE html>
@@ -96,18 +91,13 @@ HTML = '''
                     try {
                         const data = JSON.parse(text);
                         let humanText = "";
-                        
-                        if (data.cube.detected) humanText += `🟦 <b>Кубик найден!</b> (ID: <span>${data.cube.ids.join(', ')}</span>)<br>`;
+                        if (data.cube.detected) humanText += `🟦 <b>Кубик!</b> (ID: <span>${data.cube.ids.join(', ')}</span>)<br>`;
                         else humanText += `❌ Кубик не вижу.<br>`;
-                        
-                        if (data.edge.detected) humanText += `⚠️ <b class="warn">ВИЖУ КРАЙ СТОЛА!</b> (${data.edge.method})<br>`;
+                        if (data.edge.detected) humanText += `⚠️ <b class="warn">КРАЙ СТОЛА!</b> (${data.edge.method})<br>`;
                         else humanText += `✅ Край далеко.<br>`;
-                        
-                        if (data.body.detected) humanText += `🦵 <b>Человек/часть тела!</b><br>`;
+                        if (data.body.detected) humanText += `🦵 <b>Часть тела (рука/нога)!</b><br>`;
                         else humanText += `❌ Человека не вижу.<br>`;
-                        
                         if (data.objects.length > 0) humanText += `📦 Других объектов: <span>${data.objects.length}</span><br>`;
-                        
                         humanResult.innerHTML = humanText;
                         jsonResult.textContent = JSON.stringify(data, null, 2);
                     } catch (e) { humanResult.innerHTML = `<span class="warn">Ошибка сервера:</span> ${text.substring(0, 100)}...`; }
@@ -144,13 +134,13 @@ def detect_table_edge(frame):
         angle = np.degrees(np.arctan2(y2 - y1, x2 - x1))
         length = np.hypot(x2 - x1, y2 - y1)
 
-        # Поиск угла (гориз + верт)
+        # Поиск угла
         if abs(angle) < 20 or abs(angle) > 160:
             horiz_line = (x1, y1, x2, y2)
         elif abs(abs(angle) - 90) < 20:
             vert_line = (x1, y1, x2, y2)
 
-        # Поиск длинной линии (вид сверху)
+        # Поиск длинной линии сверху
         if abs(angle) < 15 and length > w * 0.35 and ((y1 + y2) / 2) > h * 0.45:
             long_horiz_line = (x1, y1, x2, y2)
 
@@ -161,6 +151,35 @@ def detect_table_edge(frame):
     if long_horiz_line is not None:
         return True, "horizontal_line"
     return False, None
+
+def detect_skin_objects(frame):
+    """Детектор кожи (руки/ноги) на основе YCrCb пространства."""
+    # Переводим в YCrCb (устойчиво к освещению)
+    ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+    
+    # Диапазон цвета кожи
+    lower_skin = np.array([0, 133, 77], dtype=np.uint8)
+    upper_skin = np.array([255, 173, 127], dtype=np.uint8)
+    
+    mask = cv2.inRange(ycrcb, lower_skin, upper_skin)
+    
+    # Убираем шум (морфология)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mask = cv2.erode(mask, kernel, iterations=1)
+    mask = cv2.dilate(mask, kernel, iterations=2)
+    
+    # Ищем контуры на маске
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    
+    body_detected = False
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        # Если пятно кожи достаточно большое (значит, это не палец на фоне, а рука/нога)
+        if area > 4000: 
+            body_detected = True
+            break
+            
+    return body_detected, mask
 
 @app.route('/analyze', methods=['POST'])
 def analyze():
@@ -180,7 +199,7 @@ def analyze():
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         
-        # 1. Кубик (Маркер 55 из словаря 4x4_250)
+        # 1. Кубик (ID 55)
         corners, ids, _ = detector.detectMarkers(gray)
         if ids is not None:
             for marker_id in ids.flatten().tolist():
@@ -188,25 +207,33 @@ def analyze():
                     result["cube"]["detected"] = True
                     result["cube"]["ids"].append(55)
 
-        # 2. Край стола (Линии)
+        # 2. Край стола
         edge_detected, method = detect_table_edge(frame)
         if edge_detected:
             result["edge"]["detected"] = True
             result["edge"]["method"] = method
 
-        # 3. Части тела (MediaPipe Pose)
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        pose_res = pose_detector.process(rgb)
-        if pose_res.pose_landmarks:
+        # 3. Части тела (Кожа)
+        body_detected, skin_mask = detect_skin_objects(frame)
+        if body_detected:
             result["body"]["detected"] = True
 
-        # 4. Остальные объекты (Контуры)
+        # 4. Остальные объекты (Контуры, исключая кожу и кубик)
         edges = cv2.Canny(gray, 30, 100)
         contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
         for cnt in contours:
             area = cv2.contourArea(cnt)
-            if area > 2000:  # Игнорируем мелкий мусор
+            if area > 2000:  # Порог площади для предметов
                 x, y, w, h = cv2.boundingRect(cnt)
+                
+                # Проверяем, не является ли этот контур кожей
+                # (берем центр контура и смотрим, есть ли там белый пиксель на маске кожи)
+                cx, cy = x + w//2, y + h//2
+                if 0 <= cy < skin_mask.shape[0] and 0 <= cx < skin_mask.shape[1]:
+                    if skin_mask[cy, cx] > 0:
+                        continue  # Если центр на маске кожи — это часть тела, пропускаем
+
                 result["objects"].append({"x": int(x), "y": int(y), "w": int(w), "h": int(h)})
 
         return jsonify(result)
