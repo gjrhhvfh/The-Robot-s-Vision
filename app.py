@@ -2,12 +2,11 @@ import os
 import cv2
 import numpy as np
 from flask import Flask, request, jsonify, render_template_string
-# Импорт rtmlib вместо mediapipe
 from rtmlib import Body
 
 app = Flask(__name__)
 
-# --- Инициализация ArUco (Словарь 4x4_250) ---
+# --- Инициализация ArUco ---
 aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250)
 aruco_params = cv2.aruco.DetectorParameters()
 aruco_params.minMarkerPerimeterRate = 0.05
@@ -16,13 +15,10 @@ aruco_params.polygonalApproxAccuracyRate = 0.05
 aruco_params.errorCorrectionRate = 0.6
 detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
 
-# --- Инициализация rtmlib (Детектор тела) ---
-# mode='lightweight' - использует самые маленькие и быстрые модели
-# backend='onnxruntime' - использует ONNX (не требует PyTorch)
-# device='cpu' - работает на процессоре
-print("Загрузка модели rtmlib... (это может занять время)")
+# --- Инициализация rtmlib ---
+print("Загрузка rtmlib...")
 body_estimator = Body(mode='lightweight', backend='onnxruntime', device='cpu')
-print("Модель загружена!")
+print("rtmlib загружен!")
 
 HTML = '''
 <!DOCTYPE html>
@@ -30,7 +26,7 @@ HTML = '''
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Зрение робота v8</title>
+    <title>Зрение робота v9</title>
     <style>
         body { font-family: sans-serif; background: #121212; color: #e0e0e0; text-align: center; padding: 10px; margin: 0; }
         video { width: 100%; max-width: 400px; border-radius: 12px; border: 2px solid #333; background: #000; }
@@ -48,7 +44,7 @@ HTML = '''
     </style>
 </head>
 <body>
-    <h3>🤖 Тест зрения v8 (rtmlib)</h3>
+    <h3>🤖 Тест зрения v9</h3>
     <video id="video" autoplay playsinline muted></video>
     <canvas id="canvas"></canvas>
     
@@ -100,17 +96,17 @@ HTML = '''
                     try {
                         const data = JSON.parse(text);
                         let humanText = "";
-                        if (data.cube.detected) humanText += `🟦 <b>Кубик!</b> (ID: <span>${data.cube.ids.join(', ')}</span>)<br>`;
-                        else humanText += `❌ Кубик не вижу.<br>`;
-                        if (data.edge.detected) humanText += `⚠️ <b class="warn">КРАЙ СТОЛА!</b> (${data.edge.method})<br>`;
-                        else humanText += `✅ Край далеко.<br>`;
+                        if (data.cube.detected) humanText += `🟦 <b>Кубик!</b><br>`;
+                        if (data.edge.detected) humanText += `⚠️ <b class="warn">КРАЙ СТОЛА!</b><br>`;
                         if (data.body.detected) humanText += `🦵 <b>Человек/часть тела!</b><br>`;
-                        else humanText += `❌ Человека не вижу.<br>`;
-                        if (data.objects.length > 0) humanText += `📦 Других объектов: <span>${data.objects.length}</span><br>`;
+                        if (data.wall.detected) humanText += `🧱 <b class="warn">СТЕНА / ПРЕПЯТСТВИЕ!</b><br>`;
+                        if (data.objects.length > 0) humanText += `📦 Объектов: <span>${data.objects.length}</span><br>`;
+                        
+                        if (humanText === "") humanText = "✅ Путь свободен.";
                         humanResult.innerHTML = humanText;
                         jsonResult.textContent = JSON.stringify(data, null, 2);
-                    } catch (e) { humanResult.innerHTML = `<span class="warn">Ошибка сервера:</span> ${text.substring(0, 100)}...`; }
-                } catch (e) { humanResult.innerHTML = `<span class="warn">Ошибка сети: ${e.message}</span>`; }
+                    } catch (e) { humanResult.innerHTML = `<span class="warn">Ошибка сервера</span>`; }
+                } catch (e) { humanResult.innerHTML = `<span class="warn">Ошибка сети</span>`; }
             }, 'image/jpeg', 0.7);
         }
     </script>
@@ -123,33 +119,53 @@ def index():
     return render_template_string(HTML)
 
 def detect_table_edge(frame):
-    """Улучшенный поиск края стола (только длинные линии внизу)."""
+    """Улучшенный поиск края: ищем непрерывную линию, пересекающую центр."""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blurred, 50, 150)
     
-    # Ищем только очень длинные линии (250 пикселей)
-    lines = cv2.HoughLinesP(edges, 1, np.pi/180, threshold=100, minLineLength=250, maxLineGap=10)
+    # Ищем длинные линии
+    lines = cv2.HoughLinesP(edges, 1, np.pi/180, threshold=100, minLineLength=250, maxLineGap=15)
     if lines is None:
-        return False, None
+        return False
 
     h, w = frame.shape[:2]
+    center_x = w // 2
     
     for line in lines:
         line = line.flatten()
         if len(line) < 4: continue
         x1, y1, x2, y2 = line[0], line[1], line[2], line[3]
         
-        # Угол наклона
         angle = np.degrees(np.arctan2(y2 - y1, x2 - x1))
         
-        # Линия должна быть горизонтальной (до 10 градусов наклона)
+        # Линия почти горизонтальная (до 10 градусов)
         if abs(angle) < 10:
-            # И находиться в нижней части экрана (ниже 45%)
+            # Линия в нижней части
             if y1 > h * 0.45 and y2 > h * 0.45:
-                return True, "horizontal_line"
+                # Проверяем, пересекает ли она центральную ось (робот едет прямо)
+                # Если линия проходит через X-центр кадра, значит край прямо по курсу
+                if min(x1, x2) < center_x < max(x1, x2):
+                    return True
                 
-    return False, None
+    return False
+
+def detect_wall(frame):
+    """Эвристика стены: если нижняя треть кадра слишком 'шумная' (нет пола)."""
+    h, w = frame.shape[:2]
+    # Берем нижнюю треть кадра (где должен быть пол/стол)
+    bottom_region = frame[int(h*0.7):h, :]
+    
+    gray = cv2.cvtColor(bottom_region, cv2.COLOR_BGR2GRAY)
+    
+    # Считаем количество границ (Canny) на единицу площади
+    edges = cv2.Canny(gray, 50, 150)
+    edge_density = np.count_nonzero(edges) / edges.size
+    
+    # Если границ слишком много (больше 8%), значит там нет ровного пола, а есть стена или крупный объект
+    if edge_density > 0.08:
+        return True
+    return False
 
 @app.route('/analyze', methods=['POST'])
 def analyze():
@@ -161,45 +177,46 @@ def analyze():
         if frame is None: return jsonify({"error": "Invalid image"}), 400
 
         result = {
-            "cube": {"detected": False, "ids": []},
-            "edge": {"detected": False, "method": None},
+            "cube": {"detected": False},
+            "edge": {"detected": False},
             "body": {"detected": False},
+            "wall": {"detected": False},
             "objects": []
         }
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         
-        # 1. Кубик
+        # 1. Кубик (ID 55)
         corners, ids, _ = detector.detectMarkers(gray)
-        if ids is not None:
-            for marker_id in ids.flatten().tolist():
-                if marker_id == 55:
-                    result["cube"]["detected"] = True
-                    result["cube"]["ids"].append(55)
+        if ids is not None and 55 in ids.flatten().tolist():
+            result["cube"]["detected"] = True
 
         # 2. Край стола
-        edge_detected, method = detect_table_edge(frame)
-        if edge_detected:
-            result["edge"]["detected"] = True
-            result["edge"]["method"] = method
+        result["edge"]["detected"] = detect_table_edge(frame)
 
         # 3. Части тела (rtmlib)
-        # rtmlib ожидает BGR изображение (как его читает OpenCV)
         try:
             keypoints, scores = body_estimator(frame)
-            # Если хотя бы одна точка тела найдена с уверенностью > 0.3
             if keypoints is not None and len(keypoints) > 0:
-                if scores.max() > 0.3:
-                    result["body"]["detected"] = True
+                # Проверяем уверенность и наличие ключевых точек (например, носа или коленей)
+                # Индексы точек в COCO: 0 - нос, 13-14 - колени, 15-16 - ступни
+                if scores.max() > 0.4: 
+                    # Если видим нос или ноги -> это точно человек, а не тень
+                    nose_score = scores[0][0] if len(scores[0]) > 0 else 0
+                    knee_score = scores[0][13] if len(scores[0]) > 13 else 0
+                    if nose_score > 0.3 or knee_score > 0.3:
+                        result["body"]["detected"] = True
         except Exception as e:
-            print(f"Ошибка rtmlib: {e}")
+            print(f"rtmlib error: {e}")
 
-        # 4. Остальные объекты (контуры)
+        # 4. Стена/препятствие
+        result["wall"]["detected"] = detect_wall(frame)
+
+        # 5. Объекты
         edges = cv2.Canny(gray, 30, 100)
         contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for cnt in contours:
-            area = cv2.contourArea(cnt)
-            if area > 2000: 
+            if cv2.contourArea(cnt) > 2000: 
                 x, y, w, h = cv2.boundingRect(cnt)
                 result["objects"].append({"x": int(x), "y": int(y), "w": int(w), "h": int(h)})
 
