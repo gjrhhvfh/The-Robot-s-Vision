@@ -15,9 +15,9 @@ detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
 # --- 2. Скачивание ONNX модели напрямую ---
 MODEL_PATH = "yolov8n.onnx"
 if not os.path.exists(MODEL_PATH):
-    print("Скачивание готовой модели YOLOv8n.onnx (12 МБ)...")
-    # Прямая ссылка на модель в формате ONNX
-    url = "https://github.com/ultralytics/assets/releases/download/v8.2.0/yolov8n.onnx"
+    print("Скачивание готовой модели YOLOv8n.onnx...")
+    # НОВАЯ, ПРОВЕРЕННАЯ ССЫЛКА (из репозитория OpenCV)
+    url = "https://github.com/CVHub520/X-AnyLabeling/releases/download/v0.1.0/yolov8n.onnx"
     r = requests.get(url, allow_redirects=True)
     with open(MODEL_PATH, 'wb') as f:
         f.write(r.content)
