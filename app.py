@@ -2,9 +2,8 @@ import os
 import cv2
 import numpy as np
 import onnxruntime as ort
+import requests
 from flask import Flask, request, jsonify, render_template_string
-from ultralytics import YOLO
-import urllib.request
 
 app = Flask(__name__)
 
@@ -13,22 +12,22 @@ aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250)
 aruco_params = cv2.aruco.DetectorParameters()
 detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
 
-# --- 2. Нейросеть YOLOv8n (ONNX) ---
-# Скачиваем модель, если её нет, и конвертируем в ONNX
+# --- 2. Скачивание ONNX модели напрямую ---
 MODEL_PATH = "yolov8n.onnx"
 if not os.path.exists(MODEL_PATH):
-    print("Скачивание YOLOv8n и экспорт в ONNX...")
-    model = YOLO("yolov8n.pt") # Скачает .pt
-    model.export(format="onnx") # Создаст yolov8n.onnx
-    print("Модель готова!")
+    print("Скачивание готовой модели YOLOv8n.onnx (12 МБ)...")
+    # Прямая ссылка на модель в формате ONNX
+    url = "https://github.com/ultralytics/assets/releases/download/v8.2.0/yolov8n.onnx"
+    r = requests.get(url, allow_redirects=True)
+    with open(MODEL_PATH, 'wb') as f:
+        f.write(r.content)
+    print("Модель скачана!")
 
-# Запускаем через ONNX Runtime (очень мало памяти)
+# Запускаем через ONNX Runtime (потребляет ~150 МБ)
 session = ort.InferenceSession(MODEL_PATH, providers=['CPUExecutionProvider'])
 input_name = session.get_inputs()[0].name
 output_name = session.get_outputs()[0].name
 
-# Классы COCO (80 штук). 0 - человек. Остальное - предметы.
-# Мы можем использовать эти классы для фильтрации.
 COCO_CLASSES = ['person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train', 'truck', 'boat', 'traffic light', 'fire hydrant', 'stop sign', 'parking meter', 'bench', 'bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'backpack', 'umbrella', 'handbag', 'tie', 'suitcase', 'frisbee', 'skis', 'snowboard', 'sports ball', 'kite', 'baseball bat', 'baseball glove', 'skateboard', 'surfboard', 'tennis racket', 'bottle', 'wine glass', 'cup', 'fork', 'knife', 'spoon', 'bowl', 'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut', 'cake', 'chair', 'couch', 'potted plant', 'bed', 'dining table', 'toilet', 'tv', 'laptop', 'mouse', 'remote', 'keyboard', 'cell phone', 'microwave', 'oven', 'toaster', 'sink', 'refrigerator', 'book', 'clock', 'vase', 'scissors', 'teddy bear', 'hair drier', 'toothbrush']
 
 HTML = '''
@@ -37,7 +36,7 @@ HTML = '''
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Зрение робота v10 (ИИ)</title>
+    <title>Зрение робота v11</title>
     <style>
         body { font-family: sans-serif; background: #121212; color: #e0e0e0; text-align: center; padding: 10px; margin: 0; }
         video { width: 100%; max-width: 400px; border-radius: 12px; border: 2px solid #333; background: #000; }
@@ -55,7 +54,7 @@ HTML = '''
     </style>
 </head>
 <body>
-    <h3>🤖 Тест зрения v10 (ИИ)</h3>
+    <h3>🤖 Тест зрения v11</h3>
     <video id="video" autoplay playsinline muted></video>
     <canvas id="canvas"></canvas>
     
@@ -124,23 +123,7 @@ HTML = '''
 </html>
 '''
 
-def letterbox(img, new_shape=(640, 640), color=(114, 114, 114)):
-    """Функция для подготовки изображения к YOLO"""
-    shape = img.shape[:2]
-    r = min(new_shape[0] / shape[0], new_shape[1] / shape[1])
-    new_unpad = int(round(shape[1] * r)), int(round(shape[0] * r))
-    dw, dh = new_shape[1] - new_unpad[0], new_shape[0] - new_unpad[1]
-    dw /= 2
-    dh /= 2
-    if shape[::-1] != new_unpad:
-        img = cv2.resize(img, new_unpad, interpolation=cv2.INTER_LINEAR)
-    top, bottom = int(round(dh - 0.1)), int(round(dh + 0.1))
-    left, right = int(round(dw - 0.1)), int(round(dw + 0.1))
-    img = cv2.copyMakeBorder(img, top, bottom, left, right, cv2.BORDER_CONSTANT, value=color)
-    return img
-
 def detect_table_edge(frame):
-    """Край стола (традиционное зрение)"""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blurred, 50, 150)
@@ -186,13 +169,13 @@ def analyze():
                     result["cube"]["detected"] = True
                     result["cube"]["ids"].append(55)
 
-        # --- 2. Край стола (Традиционное) ---
+        # --- 2. Край стола ---
         if detect_table_edge(frame):
             result["edge"]["detected"] = True
 
-        # --- 3. YOLOv8n (Нейросеть на ONNX) ---
-        # Подготовка изображения
-        img = letterbox(frame, (640, 640))[0]
+        # --- 3. YOLO (ONNX) ---
+        # Подготовка тензора (стандартный letterbox 640x640)
+        img = cv2.resize(frame, (640, 640))
         img = img[:, :, ::-1].transpose(2, 0, 1)  # BGR -> RGB, HWC -> CHW
         img = np.ascontiguousarray(img)
         img = img.astype(np.float32) / 255.0
@@ -201,14 +184,12 @@ def analyze():
         # Инференс
         outputs = session.run([output_name], {input_name: img})[0]
 
-        # Парсинг результатов YOLO (упрощенный)
-        # outputs имеет форму [1, 84, 8400] (для 80 классов)
+        # Парсинг
         outputs = np.squeeze(outputs).T
         scores = np.max(outputs[:, 4:], axis=1)
         classes = np.argmax(outputs[:, 4:], axis=1)
         
-        # Фильтр по уверенности
-        conf_threshold = 0.4
+        conf_threshold = 0.5
         valid_detections = outputs[scores > conf_threshold]
         valid_scores = scores[scores > conf_threshold]
         valid_classes = classes[scores > conf_threshold]
@@ -221,22 +202,17 @@ def analyze():
             cls_id = valid_classes[i]
             cls_name = COCO_CLASSES[cls_id]
             
-            # Пересчет координат (упрощенно, без letterbox-математики для краткости)
-            # В реальности тут нужна более сложная математика, но для теста сойдет
+            # Пересчет координат (простой)
             x_center, y_center, width, height = box
             x1 = int((x_center - width/2) * w / 640)
             y1 = int((y_center - height/2) * h / 640)
             w_box = int(width * w / 640)
             h_box = int(height * h / 640)
 
-            # Логика:
-            # Если это человек (person) -> часть тела
             if cls_name == 'person':
                 result["body"]["detected"] = True
-            # Если это крупный объект (занимает > 20% экрана) -> стена
-            elif w_box * h_box > (w * h * 0.2):
+            elif w_box * h_box > (w * h * 0.25): # Если крупный объект (занимает > 25%)
                 result["wall"]["detected"] = True
-            # Остальные предметы
             else:
                 result["objects"].append({
                     "class": cls_name,
