@@ -2,18 +2,27 @@ import os
 import cv2
 import numpy as np
 from flask import Flask, request, jsonify, render_template_string
+# Импорт rtmlib вместо mediapipe
+from rtmlib import Body
 
 app = Flask(__name__)
 
 # --- Инициализация ArUco (Словарь 4x4_250) ---
 aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250)
 aruco_params = cv2.aruco.DetectorParameters()
-# Жесткая фильтрация для кубика
 aruco_params.minMarkerPerimeterRate = 0.05
 aruco_params.maxMarkerPerimeterRate = 4.0
 aruco_params.polygonalApproxAccuracyRate = 0.05
 aruco_params.errorCorrectionRate = 0.6
 detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
+
+# --- Инициализация rtmlib (Детектор тела) ---
+# mode='lightweight' - использует самые маленькие и быстрые модели
+# backend='onnxruntime' - использует ONNX (не требует PyTorch)
+# device='cpu' - работает на процессоре
+print("Загрузка модели rtmlib... (это может занять время)")
+body_estimator = Body(mode='lightweight', backend='onnxruntime', device='cpu')
+print("Модель загружена!")
 
 HTML = '''
 <!DOCTYPE html>
@@ -21,7 +30,7 @@ HTML = '''
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Зрение робота v7</title>
+    <title>Зрение робота v8</title>
     <style>
         body { font-family: sans-serif; background: #121212; color: #e0e0e0; text-align: center; padding: 10px; margin: 0; }
         video { width: 100%; max-width: 400px; border-radius: 12px; border: 2px solid #333; background: #000; }
@@ -39,7 +48,7 @@ HTML = '''
     </style>
 </head>
 <body>
-    <h3>🤖 Тест зрения v7</h3>
+    <h3>🤖 Тест зрения v8 (rtmlib)</h3>
     <video id="video" autoplay playsinline muted></video>
     <canvas id="canvas"></canvas>
     
@@ -95,7 +104,7 @@ HTML = '''
                         else humanText += `❌ Кубик не вижу.<br>`;
                         if (data.edge.detected) humanText += `⚠️ <b class="warn">КРАЙ СТОЛА!</b> (${data.edge.method})<br>`;
                         else humanText += `✅ Край далеко.<br>`;
-                        if (data.body.detected) humanText += `🦵 <b>Часть тела (рука/нога)!</b><br>`;
+                        if (data.body.detected) humanText += `🦵 <b>Человек/часть тела!</b><br>`;
                         else humanText += `❌ Человека не вижу.<br>`;
                         if (data.objects.length > 0) humanText += `📦 Других объектов: <span>${data.objects.length}</span><br>`;
                         humanResult.innerHTML = humanText;
@@ -114,72 +123,33 @@ def index():
     return render_template_string(HTML)
 
 def detect_table_edge(frame):
-    """Ищет край стола: угол ИЛИ длинная горизонтальная линия внизу."""
+    """Улучшенный поиск края стола (только длинные линии внизу)."""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blurred, 50, 150)
-    lines = cv2.HoughLinesP(edges, 1, np.pi/180, threshold=80, minLineLength=100, maxLineGap=20)
+    
+    # Ищем только очень длинные линии (250 пикселей)
+    lines = cv2.HoughLinesP(edges, 1, np.pi/180, threshold=100, minLineLength=250, maxLineGap=10)
     if lines is None:
         return False, None
 
-    horiz_line = None
-    vert_line = None
-    long_horiz_line = None
     h, w = frame.shape[:2]
-
+    
     for line in lines:
         line = line.flatten()
         if len(line) < 4: continue
         x1, y1, x2, y2 = line[0], line[1], line[2], line[3]
+        
+        # Угол наклона
         angle = np.degrees(np.arctan2(y2 - y1, x2 - x1))
-        length = np.hypot(x2 - x1, y2 - y1)
-
-        # Поиск угла
-        if abs(angle) < 20 or abs(angle) > 160:
-            horiz_line = (x1, y1, x2, y2)
-        elif abs(abs(angle) - 90) < 20:
-            vert_line = (x1, y1, x2, y2)
-
-        # Поиск длинной линии сверху
-        if abs(angle) < 15 and length > w * 0.35 and ((y1 + y2) / 2) > h * 0.45:
-            long_horiz_line = (x1, y1, x2, y2)
-
-    if horiz_line is not None and vert_line is not None:
-        mid_y = (horiz_line[1] + vert_line[1]) / 2
-        if mid_y > h * 0.4:
-            return True, "angle"
-    if long_horiz_line is not None:
-        return True, "horizontal_line"
+        
+        # Линия должна быть горизонтальной (до 10 градусов наклона)
+        if abs(angle) < 10:
+            # И находиться в нижней части экрана (ниже 45%)
+            if y1 > h * 0.45 and y2 > h * 0.45:
+                return True, "horizontal_line"
+                
     return False, None
-
-def detect_skin_objects(frame):
-    """Детектор кожи (руки/ноги) на основе YCrCb пространства."""
-    # Переводим в YCrCb (устойчиво к освещению)
-    ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
-    
-    # Диапазон цвета кожи
-    lower_skin = np.array([0, 133, 77], dtype=np.uint8)
-    upper_skin = np.array([255, 173, 127], dtype=np.uint8)
-    
-    mask = cv2.inRange(ycrcb, lower_skin, upper_skin)
-    
-    # Убираем шум (морфология)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    mask = cv2.erode(mask, kernel, iterations=1)
-    mask = cv2.dilate(mask, kernel, iterations=2)
-    
-    # Ищем контуры на маске
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    
-    body_detected = False
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        # Если пятно кожи достаточно большое (значит, это не палец на фоне, а рука/нога)
-        if area > 4000: 
-            body_detected = True
-            break
-            
-    return body_detected, mask
 
 @app.route('/analyze', methods=['POST'])
 def analyze():
@@ -199,7 +169,7 @@ def analyze():
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         
-        # 1. Кубик (ID 55)
+        # 1. Кубик
         corners, ids, _ = detector.detectMarkers(gray)
         if ids is not None:
             for marker_id in ids.flatten().tolist():
@@ -213,27 +183,24 @@ def analyze():
             result["edge"]["detected"] = True
             result["edge"]["method"] = method
 
-        # 3. Части тела (Кожа)
-        body_detected, skin_mask = detect_skin_objects(frame)
-        if body_detected:
-            result["body"]["detected"] = True
+        # 3. Части тела (rtmlib)
+        # rtmlib ожидает BGR изображение (как его читает OpenCV)
+        try:
+            keypoints, scores = body_estimator(frame)
+            # Если хотя бы одна точка тела найдена с уверенностью > 0.3
+            if keypoints is not None and len(keypoints) > 0:
+                if scores.max() > 0.3:
+                    result["body"]["detected"] = True
+        except Exception as e:
+            print(f"Ошибка rtmlib: {e}")
 
-        # 4. Остальные объекты (Контуры, исключая кожу и кубик)
+        # 4. Остальные объекты (контуры)
         edges = cv2.Canny(gray, 30, 100)
         contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        
         for cnt in contours:
             area = cv2.contourArea(cnt)
-            if area > 2000:  # Порог площади для предметов
+            if area > 2000: 
                 x, y, w, h = cv2.boundingRect(cnt)
-                
-                # Проверяем, не является ли этот контур кожей
-                # (берем центр контура и смотрим, есть ли там белый пиксель на маске кожи)
-                cx, cy = x + w//2, y + h//2
-                if 0 <= cy < skin_mask.shape[0] and 0 <= cx < skin_mask.shape[1]:
-                    if skin_mask[cy, cx] > 0:
-                        continue  # Если центр на маске кожи — это часть тела, пропускаем
-
                 result["objects"].append({"x": int(x), "y": int(y), "w": int(w), "h": int(h)})
 
         return jsonify(result)
